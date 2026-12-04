@@ -142,21 +142,28 @@ object GeminiTts {
     }
 }
 
-// ---------------- Player (speaker, noise fix) ----------------
+// ---------------- Player (speaker, tail-noise fix v2) ----------------
 object Player {
     @Volatile private var track: AudioTrack? = null
     private const val RATE = 24000
-    private const val TRIM_MS = 100   // shesh-er noise beshi thakle 150-200 koro
+    private const val THRESHOLD = 900     // noise ekhono thakle 1500-2500 koro
+    private const val TAIL_MS = 40        // awaj-er por koto ms rakhbe
+    private const val FADE_OUT_MS = 120
+    private const val SILENCE_MS = 60     // shesh-e nissobdho
 
     private fun clean(raw: ByteArray): ByteArray {
         val s = ShortArray(raw.size / 2)
-        ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(s)
-        val n = (s.size - RATE * TRIM_MS / 1000).coerceAtLeast(0)
+        ByteBuffer.wrap(raw, 0, s.size * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(s)
+        // shesh theke ulte jekhane prothom jorur awaj pawa jay
+        var last = s.size - 1
+        while (last > 0 && abs(s[last].toInt()) < THRESHOLD) last--
+        val n = minOf(s.size, last + 1 + RATE * TAIL_MS / 1000)
         val fadeIn = minOf(n, RATE * 10 / 1000)
-        val fadeOut = minOf(n, RATE * 40 / 1000)
+        val fadeOut = minOf(n, RATE * FADE_OUT_MS / 1000)
         for (i in 0 until fadeIn) s[i] = (s[i] * i / fadeIn).toShort()
         for (i in 0 until fadeOut) s[n - 1 - i] = (s[n - 1 - i] * i / fadeOut).toShort()
-        val out = ByteArray(n * 2)
+        val total = n + RATE * SILENCE_MS / 1000
+        val out = ByteArray(total * 2)   // shesh-er extra ongsho nissobdho (zero)
         ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(s, 0, n)
         return out
     }
