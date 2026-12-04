@@ -34,6 +34,8 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import kotlin.math.abs
 
@@ -140,13 +142,29 @@ object GeminiTts {
     }
 }
 
-// ---------------- Player (speaker) ----------------
+// ---------------- Player (speaker, noise fix) ----------------
 object Player {
     @Volatile private var track: AudioTrack? = null
+    private const val RATE = 24000
+    private const val TRIM_MS = 100   // shesh-er noise beshi thakle 150-200 koro
+
+    private fun clean(raw: ByteArray): ByteArray {
+        val s = ShortArray(raw.size / 2)
+        ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(s)
+        val n = (s.size - RATE * TRIM_MS / 1000).coerceAtLeast(0)
+        val fadeIn = minOf(n, RATE * 10 / 1000)
+        val fadeOut = minOf(n, RATE * 40 / 1000)
+        for (i in 0 until fadeIn) s[i] = (s[i] * i / fadeIn).toShort()
+        for (i in 0 until fadeOut) s[n - 1 - i] = (s[n - 1 - i] * i / fadeOut).toShort()
+        val out = ByteArray(n * 2)
+        ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(s, 0, n)
+        return out
+    }
 
     @Synchronized
-    fun play(pcm: ByteArray) {
+    fun play(raw: ByteArray) {
         stop()
+        val pcm = clean(raw)
         if (pcm.isEmpty()) return
         val t = AudioTrack.Builder()
             .setAudioAttributes(
@@ -157,13 +175,18 @@ object Player {
             .setAudioFormat(
                 AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(24000)
+                    .setSampleRate(RATE)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
             )
             .setBufferSizeInBytes(pcm.size)
             .setTransferMode(AudioTrack.MODE_STATIC)
             .build()
         t.write(pcm, 0, pcm.size)
+        t.setNotificationMarkerPosition(pcm.size / 2)
+        t.setPlaybackPositionUpdateListener(object : AudioTrack.OnPlaybackPositionUpdateListener {
+            override fun onMarkerReached(a: AudioTrack?) { if (track === a) stop() }
+            override fun onPeriodicNotification(a: AudioTrack?) {}
+        }, Handler(Looper.getMainLooper()))
         t.play()
         track = t
     }
