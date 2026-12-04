@@ -64,6 +64,10 @@ class VoiceStore(ctx: Context) {
         get() = p.getString("style", "") ?: ""
         set(v) { p.edit().putString("style", v).apply() }
 
+    var trim: Float
+        get() = p.getFloat("trim", 0.2f)
+        set(v) { p.edit().putFloat("trim", v).apply() }
+
     var cards: List<String>
         get() {
             val a = JSONArray(p.getString("cards", "[]"))
@@ -142,22 +146,65 @@ object GeminiTts {
     }
 }
 
-// ---------------- Player (speaker, tail-noise fix v2) ----------------
+// ---------------- Player (speaker, junk-burst + tail trim v4) ----------------
 object Player {
     @Volatile private var track: AudioTrack? = null
     private const val RATE = 24000
-    private const val THRESHOLD = 900     // noise ekhono thakle 1500-2500 koro
-    private const val TAIL_MS = 40        // awaj-er por koto ms rakhbe
-    private const val FADE_OUT_MS = 120
+    private const val TAIL_MS = 60        // kotha-r por koto ms rakhbe
+    private const val FADE_OUT_MS = 100
     private const val SILENCE_MS = 60     // shesh-e nissobdho
 
-    private fun clean(raw: ByteArray): ByteArray {
+    /**
+     * 1) shesh-e jodi gap-er por choto, jore (kotha-r cheye beshi loud) "junk burst" thake, seta kete dey
+     * 2) tarpor shesh-er halka noise ratio diye kete, fade-out + nissobdho jure dey
+     */
+    private fun clean(raw: ByteArray, ratio: Float): Pair<ByteArray, Float> {
         val s = ShortArray(raw.size / 2)
         ByteBuffer.wrap(raw, 0, s.size * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(s)
-        // shesh theke ulte jekhane prothom jorur awaj pawa jay
-        var last = s.size - 1
-        while (last > 0 && abs(s[last].toInt()) < THRESHOLD) last--
-        val n = minOf(s.size, last + 1 + RATE * TAIL_MS / 1000)
+        val frame = RATE * 20 / 1000
+        val nf = s.size / frame
+        if (nf < 2) return Pair(ByteArray(0), 0f)
+        val rms = DoubleArray(nf) { fr ->
+            var sum = 0.0
+            for (i in fr * frame until (fr + 1) * frame) { val v = s[i].toDouble(); sum += v * v }
+            Math.sqrt(sum / frame)
+        }
+
+        // ---- step 1: trailing junk burst remove ----
+        val segs = ArrayList<IntArray>()
+        var fi = 0
+        while (fi < nf) {
+            if (rms[fi] > 150) {
+                var e = fi
+                var g = fi
+                while (g < nf && g - e <= 6) { if (rms[g] > 150) e = g; g++ }
+                segs.add(intArrayOf(fi, e))
+                fi = e + 1
+            } else fi++
+        }
+        var endF = nf - 1
+        while (segs.size >= 2) {
+            val last = segs[segs.size - 1]
+            val prevVals = ArrayList<Double>()
+            for (k in 0 until segs.size - 1) for (q in segs[k][0]..segs[k][1]) if (rms[q] > 150) prevVals.add(rms[q])
+            prevVals.sort()
+            val base = prevVals[prevVals.size / 2]
+            var mx = 0.0
+            for (q in last[0]..last[1]) mx = maxOf(mx, rms[q])
+            val durMs = (last[1] - last[0] + 1) * 20
+            if (durMs <= 600 && mx > 1.3 * base) {
+                segs.removeAt(segs.size - 1)
+                endF = segs[segs.size - 1][1]
+            } else break
+        }
+
+        // ---- step 2: relative tail trim ----
+        val upto = endF + 1
+        val speech = rms.copyOfRange(0, upto).sortedArray()[(upto * 0.9).toInt().coerceAtMost(upto - 1)]
+        val thr = speech * ratio
+        var lastF = endF
+        while (lastF > 0 && rms[lastF] < thr) lastF--
+        val n = minOf(s.size, (lastF + 1) * frame + RATE * TAIL_MS / 1000)
         val fadeIn = minOf(n, RATE * 10 / 1000)
         val fadeOut = minOf(n, RATE * FADE_OUT_MS / 1000)
         for (i in 0 until fadeIn) s[i] = (s[i] * i / fadeIn).toShort()
@@ -165,14 +212,15 @@ object Player {
         val total = n + RATE * SILENCE_MS / 1000
         val out = ByteArray(total * 2)   // shesh-er extra ongsho nissobdho (zero)
         ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(s, 0, n)
-        return out
+        return Pair(out, (s.size - n).toFloat() / RATE)
     }
 
+    /** returns koto second kata hoyeche */
     @Synchronized
-    fun play(raw: ByteArray) {
+    fun play(raw: ByteArray, ratio: Float): Float {
         stop()
-        val pcm = clean(raw)
-        if (pcm.isEmpty()) return
+        val (pcm, trimmed) = clean(raw, ratio)
+        if (pcm.isEmpty()) return 0f
         val t = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -196,6 +244,7 @@ object Player {
         }, Handler(Looper.getMainLooper()))
         t.play()
         track = t
+        return trimmed
     }
 
     @Synchronized
@@ -220,7 +269,10 @@ object Speaker {
                 val f = s.cacheFile(text)
                 val pcm = if (f.exists()) f.readBytes()
                 else GeminiTts.synth(s, text).also { f.writeBytes(it) }
-                Player.play(pcm)
+                val trimmed = Player.play(pcm, s.trim)
+                main.post {
+                    Toast.makeText(app, "kata: ${"%.1f".format(trimmed)}s", Toast.LENGTH_SHORT).show()
+                }
             } catch (e: Exception) {
                 main.post { Toast.makeText(app, e.message ?: "Error", Toast.LENGTH_LONG).show() }
             }
@@ -235,6 +287,7 @@ class MainActivity : Activity() {
     private lateinit var keysEt: EditText
     private lateinit var styleEt: EditText
     private lateinit var modelEt: EditText
+    private lateinit var trimEt: EditText
     private lateinit var voiceSp: Spinner
     private val voices = listOf(
         "Kore", "Aoede", "Leda", "Zephyr", "Callirrhoe", "Autonoe", "Despina",
@@ -283,6 +336,13 @@ class MainActivity : Activity() {
         modelEt = EditText(this).apply { setText(store.model); setSingleLine() }
         root.addView(modelEt)
 
+        label("Trim level: noise ashle barao (0.3, 0.4), kotha kete gele komao (0.1)")
+        trimEt = EditText(this).apply {
+            setText(store.trim.toString()); setSingleLine()
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        root.addView(trimEt)
+
         root.addView(button("Save settings") { saveSettings(); toast("Saved") })
 
         label("Test / new line")
@@ -329,6 +389,7 @@ class MainActivity : Activity() {
         store.voice = voiceSp.selectedItem as String
         store.style = styleEt.text.toString().trim()
         store.model = modelEt.text.toString().trim().ifEmpty { "gemini-3.8-flash-tts" }
+        store.trim = (trimEt.text.toString().toFloatOrNull() ?: 0.2f).coerceIn(0.02f, 0.9f)
     }
 
     private fun refreshCards() {
