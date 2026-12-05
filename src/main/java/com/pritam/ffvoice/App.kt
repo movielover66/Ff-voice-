@@ -8,6 +8,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -17,8 +18,10 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -83,6 +86,10 @@ class VoiceStore(ctx: Context) {
         get() = p.getString("model", "gemini-3.8-flash-tts") ?: "gemini-3.8-flash-tts"
         set(v) { p.edit().putString("model", v).apply() }
 
+    var sttModel: String
+        get() = p.getString("sttModel", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite"
+        set(v) { p.edit().putString("sttModel", v).apply() }
+
     var style: String
         get() = p.getString("style", "") ?: ""
         set(v) { p.edit().putString("style", v).apply() }
@@ -119,7 +126,7 @@ class VoiceStore(ctx: Context) {
     fun soundFile(s: Snd): File = File(File(app.filesDir, "sounds").apply { mkdirs() }, s.file)
 
     fun cacheFile(text: String, v: String = voice): File {
-        val raw = "$model|$v|$style|$text"
+        val raw = "v2|$model|$v|$style|$text"
         val h = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
             .joinToString("") { "%02x".format(it) }.take(32)
         val dir = File(app.cacheDir, "tts").apply { mkdirs() }
@@ -136,44 +143,47 @@ object GeminiTts {
     private val cooldown = ConcurrentHashMap<String, Long>()
 
     fun status(key: String): String {
-        val t = cooldown[key] ?: return "ready"
+        val t = cooldown["$key|tts"] ?: return "ready"
         val left = (t - System.currentTimeMillis()) / 1000
         return if (left > 0) "limit: ${left}s" else "ready"
     }
 
-    fun synth(store: VoiceStore, text: String, voice: String = store.voice): ByteArray {
+    /** key rotation: ekta key fail/limit hole porer key-te jay */
+    private fun <T> rotate(store: VoiceStore, tag: String, block: (String) -> T): T {
         val keys = store.keys
         if (keys.isEmpty()) throw Exception("Gemini key nai. Settings-e key add koro.")
-        val prompt = if (store.style.isBlank()) text else "${store.style}: $text"
         val start = store.keyIndex % keys.size
         var last = "Unknown error"
         var tried = false
         for (i in keys.indices) {
             val idx = (start + i) % keys.size
             val k = keys[idx]
-            if ((cooldown[k] ?: 0L) > System.currentTimeMillis()) { last = "Key ${idx + 1}: cooldown"; continue }
+            val ck = "$k|$tag"
+            if ((cooldown[ck] ?: 0L) > System.currentTimeMillis()) { last = "Key ${idx + 1}: cooldown"; continue }
             tried = true
             try {
-                val pcm = call(k, store.model, voice, prompt)
+                val r = block(k)
                 store.keyIndex = idx
-                return pcm
+                return r
             } catch (e: RetryKey) {
-                if (e.coolMs > 0) cooldown[k] = System.currentTimeMillis() + e.coolMs
+                if (e.coolMs > 0) cooldown[ck] = System.currentTimeMillis() + e.coolMs
                 last = "Key ${idx + 1}: ${e.message}"
             }
         }
         throw Exception(if (!tried) "Shob key limit-e. Kichukkhon por try koro." else "Shob key fail. $last")
     }
 
-    private fun call(key: String, model: String, voice: String, prompt: String): ByteArray {
-        val body = JSONObject().apply {
-            put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
-            put("generationConfig", JSONObject().apply {
-                put("responseModalities", JSONArray().put("AUDIO"))
-                put("speechConfig", JSONObject().put("voiceConfig",
-                    JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice))))
-            })
-        }
+    fun synth(store: VoiceStore, text: String, voice: String = store.voice): ByteArray {
+        // style ta "director's notes" hishebe jay, tai ota ar kotha-r moto bola hoy na
+        val prompt = if (store.style.isBlank()) text
+        else "### DIRECTOR'S NOTES\nStyle: ${store.style}\n\n### TRANSCRIPT\n$text"
+        return rotate(store, "tts") { k -> callTts(k, store.model, voice, prompt) }
+    }
+
+    fun transcribe(store: VoiceStore, wav: ByteArray): String =
+        rotate(store, "stt") { k -> callStt(k, store.sttModel, wav) }
+
+    private fun post(key: String, model: String, body: JSONObject): JSONObject {
         val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
         val c = url.openConnection() as HttpURLConnection
         try {
@@ -185,14 +195,7 @@ object GeminiTts {
             c.setRequestProperty("x-goog-api-key", key)
             c.outputStream.use { it.write(body.toString().toByteArray()) }
             val code = c.responseCode
-            if (code == 200) {
-                val resp = JSONObject(c.inputStream.bufferedReader().readText())
-                val parts = resp.optJSONArray("candidates")?.optJSONObject(0)
-                    ?.optJSONObject("content")?.optJSONArray("parts")
-                val data = parts?.optJSONObject(0)?.optJSONObject("inlineData")?.optString("data")
-                if (data.isNullOrEmpty()) throw RetryKey("audio ashe nai", 5_000)
-                return Base64.decode(data, Base64.DEFAULT)
-            }
+            if (code == 200) return JSONObject(c.inputStream.bufferedReader().readText())
             val err = (c.errorStream ?: c.inputStream).bufferedReader().readText().take(200)
             when {
                 code == 429 -> throw RetryKey("HTTP 429 (limit)", 90_000)
@@ -205,6 +208,41 @@ object GeminiTts {
         } finally {
             c.disconnect()
         }
+    }
+
+    private fun callTts(key: String, model: String, voice: String, prompt: String): ByteArray {
+        val body = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
+            put("generationConfig", JSONObject().apply {
+                put("responseModalities", JSONArray().put("AUDIO"))
+                put("speechConfig", JSONObject().put("voiceConfig",
+                    JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice))))
+            })
+        }
+        val resp = post(key, model, body)
+        val parts = resp.optJSONArray("candidates")?.optJSONObject(0)
+            ?.optJSONObject("content")?.optJSONArray("parts")
+        val data = parts?.optJSONObject(0)?.optJSONObject("inlineData")?.optString("data")
+        if (data.isNullOrEmpty()) throw RetryKey("audio ashe nai", 5_000)
+        return Base64.decode(data, Base64.DEFAULT)
+    }
+
+    private fun callStt(key: String, model: String, wav: ByteArray): String {
+        val prompt = "Transcribe this audio exactly as spoken, with correct spelling and punctuation. " +
+            "Write each language in its own native script (Bengali in Bengali script, Hindi in Devanagari, English in English). " +
+            "Output ONLY the transcript text, nothing else."
+        val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
+        val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray()
+            .put(JSONObject().put("text", prompt))
+            .put(JSONObject().put("inlineData", JSONObject().put("mimeType", "audio/wav").put("data", b64))))))
+        val resp = post(key, model, body)
+        val parts = resp.optJSONArray("candidates")?.optJSONObject(0)
+            ?.optJSONObject("content")?.optJSONArray("parts")
+        val sb = StringBuilder()
+        if (parts != null) for (i in 0 until parts.length()) sb.append(parts.optJSONObject(i)?.optString("text") ?: "")
+        val out = sb.toString().trim().trim('"')
+        if (out.isEmpty()) throw Exception("Kichu shona jay ni, abar bolo.")
+        return out
     }
 }
 
@@ -400,6 +438,114 @@ object Speaker {
 }
 
 // =====================================================================
+//  VOICE TYPING  (mic -> WAV -> Gemini transcribe)
+// =====================================================================
+object Mic {
+    private const val RATE = 16000
+    @Volatile private var recording = false
+    @Volatile private var rec: AudioRecord? = null
+    private var thread: Thread? = null
+    private var buf = java.io.ByteArrayOutputStream()
+
+    val isRecording: Boolean get() = recording
+
+    @Synchronized
+    fun start(): Boolean {
+        if (recording) return true
+        val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val r = try {
+            AudioRecord(MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192))
+        } catch (e: Exception) { return false }
+        if (r.state != AudioRecord.STATE_INITIALIZED) { r.release(); return false }
+        val b = java.io.ByteArrayOutputStream()
+        buf = b
+        rec = r
+        recording = true
+        r.startRecording()
+        thread = Thread {
+            val tmp = ByteArray(4096)
+            while (recording && b.size() < 1_920_000) {   // max ~60 second
+                val n = r.read(tmp, 0, tmp.size)
+                if (n > 0) b.write(tmp, 0, n) else if (n < 0) break
+            }
+        }.also { it.start() }
+        return true
+    }
+
+    /** raw PCM 16kHz mono 16-bit */
+    @Synchronized
+    fun stop(): ByteArray {
+        recording = false
+        try { thread?.join(800) } catch (_: Exception) {}
+        rec?.let {
+            try { it.stop() } catch (_: Exception) {}
+            it.release()
+        }
+        rec = null
+        return buf.toByteArray()
+    }
+
+    fun toWav(pcm: ByteArray): ByteArray {
+        val bb = ByteBuffer.allocate(44 + pcm.size).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put("RIFF".toByteArray()); bb.putInt(36 + pcm.size); bb.put("WAVE".toByteArray())
+        bb.put("fmt ".toByteArray()); bb.putInt(16); bb.putShort(1); bb.putShort(1)
+        bb.putInt(RATE); bb.putInt(RATE * 2); bb.putShort(2); bb.putShort(16)
+        bb.put("data".toByteArray()); bb.putInt(pcm.size); bb.put(pcm)
+        return bb.array()
+    }
+}
+
+object Dictation {
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile var busy = false
+
+    private fun toast(app: Context, s: String) = Toast.makeText(app, s, Toast.LENGTH_LONG).show()
+
+    /** 1st tap = recording shuru, 2nd tap = shesh + text banano. onState: "rec" / "busy" / "idle" */
+    fun toggle(ctx: Context, onState: (String) -> Unit, onText: (String) -> Unit) {
+        val app = ctx.applicationContext
+        if (busy) return
+        if (!Mic.isRecording) {
+            if (app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                toast(app, "Age app-e Bolo tab-e giye mic permission dao")
+                return
+            }
+            if (!Mic.start()) { toast(app, "Mic chalu hoy ni (onno app mic use korche?)"); return }
+            onState("rec")
+            return
+        }
+        val pcm = Mic.stop()
+        if (pcm.size < 16000) { onState("idle"); toast(app, "Onek chhoto, abar bolo"); return }
+        var peak = 0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val v = abs(((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt())
+            if (v > peak) peak = v
+            i += 2
+        }
+        if (peak < 150) {
+            onState("idle")
+            toast(app, "Mic-e awaj ashe ni. Game mic dhore thakle app-er bhitor theke try koro.")
+            return
+        }
+        busy = true
+        onState("busy")
+        Thread {
+            try {
+                val text = GeminiTts.transcribe(VoiceStore(app), Mic.toWav(pcm))
+                main.post { onText(text) }
+            } catch (e: Exception) {
+                main.post { toast(app, e.message ?: "Error") }
+            } finally {
+                busy = false
+                main.post { onState("idle") }
+            }
+        }.start()
+    }
+}
+
+// =====================================================================
 //  UI KIT  (dark theme, rounded cards)
 // =====================================================================
 object UI {
@@ -449,6 +595,27 @@ object UI {
             isClickable = true
             setOnClickListener { onClick() }
         }
+
+    fun setMic(tv: TextView, st: String) {
+        val c = tv.context
+        when (st) {
+            "rec" -> {
+                tv.text = "\u23FA  Shesh koro (sunchi...)"
+                tv.setTextColor(Color.WHITE)
+                tv.background = ripple(bg(DANGER, 14, c))
+            }
+            "busy" -> {
+                tv.text = "\u2026  Likhchi"
+                tv.setTextColor(MUTED)
+                tv.background = ripple(bg(CARD2, 14, c))
+            }
+            else -> {
+                tv.text = "\uD83C\uDFA4  Voice-e likho"
+                tv.setTextColor(ACCENT)
+                tv.background = ripple(bg(CARD2, 14, c))
+            }
+        }
+    }
 
     fun chip(c: Context, label: String, selected: Boolean, onClick: () -> Unit) =
         TextView(c).apply {
@@ -645,6 +812,19 @@ class MainActivity : Activity() {
             et.setText(draft)
             homeEt = et
             sc.addView(et, UI.lp(c, t = 10))
+
+            var micRef: TextView? = null
+            val mic = UI.button(c, "\uD83C\uDFA4  Voice-e likho", false) {
+                if (c.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    c.requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+                } else {
+                    Dictation.toggle(c, { st -> micRef?.let { UI.setMic(it, st) } },
+                        { t -> et.setText(t); et.setSelection(et.text.length) })
+                }
+            }
+            micRef = mic
+            UI.setMic(mic, if (Mic.isRecording) "rec" else if (Dictation.busy) "busy" else "idle")
+            sc.addView(mic, UI.lp(c, t = 10))
 
             val gr = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
             gr.addView(UI.chip(c, "\uD83D\uDC69 Female", store.gender == "F") { store.gender = "F"; showTab(0) }, UI.lp(c, w = UI.WRAP, e = 6))
@@ -849,12 +1029,15 @@ class MainActivity : Activity() {
             // advanced
             val ac = UI.card(c)
             ac.addView(UI.text(c, "Advanced", 15f, UI.TEXT, true))
-            ac.addView(UI.text(c, "Style prompt (optional)", 11f, UI.MUTED), UI.lp(c, t = 10))
+            ac.addView(UI.text(c, "Style (optional) - describe koro, e.g. soft young girl voice, calm", 11f, UI.MUTED), UI.lp(c, t = 10))
             val se = UI.edit(c, "e.g. Say sweetly in a soft voice"); se.setText(store.style)
             ac.addView(se, UI.lp(c, t = 4))
             ac.addView(UI.text(c, "Model", 11f, UI.MUTED), UI.lp(c, t = 10))
             val me = UI.edit(c, "gemini-3.8-flash-tts"); me.setText(store.model)
             ac.addView(me, UI.lp(c, t = 4))
+            ac.addView(UI.text(c, "Voice typing model", 11f, UI.MUTED), UI.lp(c, t = 10))
+            val sme = UI.edit(c, "gemini-3.5-flash-lite"); sme.setText(store.sttModel)
+            ac.addView(sme, UI.lp(c, t = 4))
             ac.addView(UI.text(c, "Trim level (noise ashle barao 0.3-0.4, kotha kete gele komao 0.1)", 11f, UI.MUTED), UI.lp(c, t = 10))
             val te = UI.edit(c, "0.2")
             te.setText(store.trim.toString())
@@ -863,6 +1046,7 @@ class MainActivity : Activity() {
             ac.addView(UI.button(c, "Save") {
                 store.style = se.text.toString().trim()
                 store.model = me.text.toString().trim().ifEmpty { "gemini-3.8-flash-tts" }
+                store.sttModel = sme.text.toString().trim().ifEmpty { "gemini-3.5-flash-lite" }
                 store.trim = (te.text.toString().toFloatOrNull() ?: 0.2f).coerceIn(0.02f, 0.9f)
                 toast("Saved")
             }, UI.lp(c, t = 14))
@@ -902,9 +1086,14 @@ class OverlayService : Service() {
         val n = Notification.Builder(this, "ov")
             .setContentTitle("FF Voice chalu ache")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
-        if (Build.VERSION.SDK_INT >= 29)
+        if (Build.VERSION.SDK_INT >= 30) {
+            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            startForeground(1, n, type)
+        } else if (Build.VERSION.SDK_INT >= 29) {
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        else startForeground(1, n)
+        } else startForeground(1, n)
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         showBubble()
     }
@@ -984,6 +1173,14 @@ class OverlayService : Service() {
                 0 -> {
                     val et = UI.edit(this, "Ki bolbe...", true)
                     holder.addView(et, UI.lp(this, t = 8))
+                    var micRef: TextView? = null
+                    val mic = UI.button(this, "\uD83C\uDFA4  Voice-e likho", false) {
+                        Dictation.toggle(this, { st -> micRef?.let { UI.setMic(it, st) } },
+                            { t -> et.setText(t); et.setSelection(et.text.length) })
+                    }
+                    micRef = mic
+                    UI.setMic(mic, if (Mic.isRecording) "rec" else if (Dictation.busy) "busy" else "idle")
+                    holder.addView(mic, UI.lp(this, t = 8))
                     holder.addView(UI.button(this, "\u25B6  Send") {
                         val t = et.text.toString().trim()
                         if (t.isNotEmpty()) Speaker.say(this, t)
