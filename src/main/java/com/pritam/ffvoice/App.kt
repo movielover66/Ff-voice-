@@ -54,6 +54,17 @@ import kotlin.math.abs
 // =====================================================================
 data class Snd(val name: String, val file: String)
 
+object Voices {
+    val female = listOf(
+        "Kore", "Aoede", "Leda", "Zephyr", "Callirrhoe", "Autonoe", "Despina",
+        "Erinome", "Laomedeia", "Achernar", "Gacrux", "Pulcherrima", "Vindemiatrix", "Sulafat"
+    )
+    val male = listOf(
+        "Charon", "Puck", "Fenrir", "Orus", "Enceladus", "Iapetus", "Umbriel", "Algenib",
+        "Algieba", "Alnilam", "Achird", "Schedar", "Rasalgethi", "Sadachbia", "Sadaltager", "Zubenelgenubi"
+    )
+}
+
 class VoiceStore(ctx: Context) {
     private val app = ctx.applicationContext
     private val p = app.getSharedPreferences("ffvoice", Context.MODE_PRIVATE)
@@ -449,12 +460,22 @@ object Mic {
 
     val isRecording: Boolean get() = recording
 
+    // game mic dhorle ek source silent hoy, tai silent hole porer bar onno source try kora hoy
+    private val sources = intArrayOf(
+        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+        MediaRecorder.AudioSource.MIC,
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+        MediaRecorder.AudioSource.CAMCORDER
+    )
+    @Volatile private var srcIdx = 0
+    fun nextSource() { srcIdx = (srcIdx + 1) % sources.size }
+
     @Synchronized
     fun start(): Boolean {
         if (recording) return true
         val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val r = try {
-            AudioRecord(MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO,
+            AudioRecord(sources[srcIdx], RATE, AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192))
         } catch (e: Exception) { return false }
         if (r.state != AudioRecord.STATE_INITIALIZED) { r.release(); return false }
@@ -526,7 +547,8 @@ object Dictation {
         }
         if (peak < 150) {
             onState("idle")
-            toast(app, "Mic-e awaj ashe ni. Game mic dhore thakle app-er bhitor theke try koro.")
+            Mic.nextSource()
+            toast(app, "Mic-e awaj ashe ni. Abar mic chap-o (onno mic mode try korbe). Na hole keyboard-er mic use koro.")
             return
         }
         busy = true
@@ -699,14 +721,8 @@ class MainActivity : Activity() {
     private var homeEt: EditText? = null
     private val handler = Handler(Looper.getMainLooper())
 
-    private val femaleVoices = listOf(
-        "Kore", "Aoede", "Leda", "Zephyr", "Callirrhoe", "Autonoe", "Despina",
-        "Erinome", "Laomedeia", "Achernar", "Gacrux", "Pulcherrima", "Vindemiatrix", "Sulafat"
-    )
-    private val maleVoices = listOf(
-        "Charon", "Puck", "Fenrir", "Orus", "Enceladus", "Iapetus", "Umbriel", "Algenib",
-        "Algieba", "Alnilam", "Achird", "Schedar", "Rasalgethi", "Sadachbia", "Sadaltager", "Zubenelgenubi"
-    )
+    private val femaleVoices = Voices.female
+    private val maleVoices = Voices.male
     private val styles = listOf(
         "Normal" to "",
         "Casual" to "Say naturally and casually, like chatting with a friend",
@@ -1100,14 +1116,16 @@ class OverlayService : Service() {
 
     private fun showBubble() {
         val p = params(dp(54), dp(54), false).apply { x = dp(8); y = dp(200) }
-        val v = TextView(this).apply {
-            text = "\uD83C\uDF99"
-            textSize = 22f
-            gravity = Gravity.CENTER
+        val v = ImageView(this).apply {
+            setImageResource(R.drawable.face)
+            scaleType = ImageView.ScaleType.CENTER_CROP
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(0xE6B05CFF.toInt())
+                setColor(0xFF121419.toInt())
+                setStroke(dp(2), 0xFFB05CFF.toInt())
             }
+            outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
+            clipToOutline = true
         }
         var dx = 0f; var dy = 0f; var sx = 0; var sy = 0; var moved = false
         v.setOnTouchListener { _, e ->
@@ -1152,6 +1170,23 @@ class OverlayService : Service() {
         val holder = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         val genderRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val voiceChips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val voiceScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(voiceChips)
+        }
+        fun renderVoices() {
+            voiceChips.removeAllViews()
+            val female = store.gender != "M"
+            val list = if (female) Voices.female else Voices.male
+            val cur = if (female) store.femaleVoice else store.maleVoice
+            list.forEach { v ->
+                voiceChips.addView(UI.chip(this, v, v == cur) {
+                    if (female) store.femaleVoice = v else store.maleVoice = v
+                    renderVoices()
+                }, UI.lp(this, w = UI.WRAP, e = 6))
+            }
+        }
         fun renderGender() {
             genderRow.removeAllViews()
             genderRow.addView(UI.chip(this, "\uD83D\uDC69 Female", store.gender == "F") {
@@ -1160,6 +1195,7 @@ class OverlayService : Service() {
             genderRow.addView(UI.chip(this, "\uD83D\uDC68 Male", store.gender == "M") {
                 store.gender = "M"; renderGender()
             }, UI.lp(this, w = UI.WRAP))
+            renderVoices()
         }
         renderGender()
 
@@ -1192,6 +1228,7 @@ class OverlayService : Service() {
         }
 
         box.addView(genderRow)
+        box.addView(voiceScroll, UI.lp(this, t = 8))
         box.addView(tabsRow, UI.lp(this, t = 8))
         box.addView(holder)
         val vl = UI.text(this, "Volume ${(store.volume * 100).toInt()}%", 12f, UI.MUTED)
